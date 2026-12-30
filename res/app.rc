@@ -1,0 +1,37 @@
+#include <windows.h>
+#include "../src/resource.h"
+#include "../src/version.h"
+
+IDI_APP    ICON "app.ico"
+IDI_PAUSED ICON "paused.ico"
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     APP_VERSION_NUM
+PRODUCTVERSION  APP_VERSION_NUM
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_APP
+FILESUBTYPE     0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "ClickGuard"
+            VALUE "FileDescription",  "ClickGuard - mouse double-click fix"
+            VALUE "FileVersion",      APP_VERSION_A
+            VALUE "InternalName",     "ClickGuard"
+            VALUE "LegalCopyright",   "Free to use"
+            VALUE "OriginalFilename", "ClickGuard.exe"
+            VALUE "ProductName",      "ClickGuard"
+            VALUE "ProductVersion",   APP_VERSION_A
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

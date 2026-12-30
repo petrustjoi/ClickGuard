@@ -1,0 +1,5 @@
+build/
+dist/
+res/*_preview.png
+*.o
+*.exe

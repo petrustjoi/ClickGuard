@@ -1,0 +1,62 @@
+name: Build and Release ClickGuard
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install cross-compiler and icon dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends mingw-w64 python3-pil zip
+
+      - name: Build ClickGuard.exe
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Package release assets
+        run: |
+          cp README.md LICENSE dist/
+          (cd dist && zip -9 ClickGuard-win64.zip ClickGuard.exe README.md LICENSE)
+          rm -f dist/README.md dist/LICENSE
+          (cd dist && sha256sum ClickGuard.exe ClickGuard-win64.zip > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/ClickGuard.exe \
+              dist/ClickGuard-win64.zip \
+              dist/SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/ClickGuard.exe \
+              dist/ClickGuard-win64.zip \
+              dist/SHA256SUMS.txt \
+              --target "${{ github.sha }}" \
+              --title "ClickGuard $TAG" \
+              --generate-notes
+          fi
