@@ -29,7 +29,33 @@ const wchar_t* kMutex = L"Local\\ClickGuard.SingleInstance";
 const wchar_t* kSettingsKey = L"Software\\ClickGuard";
 
 enum { WM_TRAY = WM_APP + 10, WM_APP_SHOW, WM_APP_EXIT };
-enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_REHOOK, TIMER_SAVE, TIMER_TRAY_RETRY };
+enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_REHOOK, TIMER_SAVE, TIMER_TRAY_RETRY, TIMER_WAKE_REHOOK };
+
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1
+#endif
+#ifndef WTS_CONSOLE_CONNECT
+#define WTS_CONSOLE_CONNECT 0x1
+#endif
+#ifndef WTS_REMOTE_CONNECT
+#define WTS_REMOTE_CONNECT 0x3
+#endif
+#ifndef WTS_SESSION_LOGON
+#define WTS_SESSION_LOGON 0x5
+#endif
+#ifndef WTS_SESSION_UNLOCK
+#define WTS_SESSION_UNLOCK 0x8
+#endif
+#ifndef PBT_POWERSETTINGCHANGE
+#define PBT_POWERSETTINGCHANGE 0x8013
+#endif
+#ifndef PBT_APMRESUMECRITICAL
+#define PBT_APMRESUMECRITICAL 0x0006
+#endif
+
+const GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}
+};
 
 enum Id {
     ID_NONE = 0, ID_MASTER, ID_SLIDER,
@@ -80,6 +106,12 @@ bool g_dragSlider = false, g_tracking = false;
 bool g_noSave = false;
 LONG g_lastBlocked = -1;
 float g_anim[ID_COUNT];
+
+HMODULE g_wtsMod = nullptr;
+bool g_wtsRegistered = false;
+HPOWERNOTIFY g_suspendNotify = nullptr;
+HPOWERNOTIFY g_displayNotify = nullptr;
+int g_wakeRehooksLeft = 0;
 
 FontFamily *g_famRegular, *g_famSemi;
 Font *fTitle, *fBody, *fSub, *fValue, *fUnit, *fChip, *fStat;
@@ -834,6 +866,59 @@ void ToDip(LPARAM lp, REAL& x, REAL& y) {
     y = GET_Y_LPARAM(lp) / g_scale;
 }
 
+void RegisterHealthNotifications(HWND hwnd) {
+    g_wtsMod = LoadLibraryExW(L"wtsapi32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (g_wtsMod) {
+        typedef BOOL(WINAPI * WtsRegFn)(HWND, DWORD);
+        auto fn = reinterpret_cast<WtsRegFn>(GetProcAddress(g_wtsMod, "WTSRegisterSessionNotification"));
+        if (fn && fn(hwnd, 0 /*NOTIFY_FOR_THIS_SESSION*/)) g_wtsRegistered = true;
+    }
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef HPOWERNOTIFY(WINAPI * RegSuspendFn)(HANDLE, DWORD);
+        auto regSusp = reinterpret_cast<RegSuspendFn>(GetProcAddress(u32, "RegisterSuspendResumeNotification"));
+        if (regSusp) g_suspendNotify = regSusp(hwnd, DEVICE_NOTIFY_WINDOW_HANDLE);
+
+        typedef HPOWERNOTIFY(WINAPI * RegPowerFn)(HANDLE, LPCGUID, DWORD);
+        auto regPow = reinterpret_cast<RegPowerFn>(GetProcAddress(u32, "RegisterPowerSettingNotification"));
+        if (regPow) g_displayNotify = regPow(hwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
+}
+
+void UnregisterHealthNotifications(HWND hwnd) {
+    if (g_wtsRegistered && g_wtsMod) {
+        typedef BOOL(WINAPI * WtsUnregFn)(HWND);
+        auto fn = reinterpret_cast<WtsUnregFn>(GetProcAddress(g_wtsMod, "WTSUnRegisterSessionNotification"));
+        if (fn) fn(hwnd);
+        g_wtsRegistered = false;
+    }
+    if (g_wtsMod) {
+        FreeLibrary(g_wtsMod);
+        g_wtsMod = nullptr;
+    }
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        typedef BOOL(WINAPI * UnregSuspendFn)(HPOWERNOTIFY);
+        auto unregSusp = reinterpret_cast<UnregSuspendFn>(GetProcAddress(u32, "UnregisterSuspendResumeNotification"));
+        if (unregSusp && g_suspendNotify) {
+            unregSusp(g_suspendNotify);
+            g_suspendNotify = nullptr;
+        }
+        typedef BOOL(WINAPI * UnregPowerFn)(HPOWERNOTIFY);
+        auto unregPow = reinterpret_cast<UnregPowerFn>(GetProcAddress(u32, "UnregisterPowerSettingNotification"));
+        if (unregPow && g_displayNotify) {
+            unregPow(g_displayNotify);
+            g_displayNotify = nullptr;
+        }
+    }
+}
+
+void ScheduleWakeRehooks(HWND hwnd) {
+    Engine::Rehook();
+    g_wakeRehooksLeft = 3;
+    SetTimer(hwnd, TIMER_WAKE_REHOOK, 600, nullptr);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_TASKBARCREATED && WM_TASKBARCREATED) {
         g_trayAdded = false;
@@ -843,6 +928,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
             g_hwnd = hwnd;
+            RegisterHealthNotifications(hwnd);
             return 0;
 
         case WM_PAINT: {
@@ -952,6 +1038,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 Invalidate();
                 if (!busy) KillTimer(hwnd, TIMER_ANIM);
             } else if (wp == TIMER_REFRESH) {
+                Engine::CheckHealth();
                 LONG b = Engine::BlockedCount();
                 if (b != g_lastBlocked) {
                     g_lastBlocked = b;
@@ -960,6 +1047,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (wp == TIMER_REHOOK) {
                 Engine::Rehook();
+            } else if (wp == TIMER_WAKE_REHOOK) {
+                Engine::Rehook();
+                if (--g_wakeRehooksLeft <= 0) KillTimer(hwnd, TIMER_WAKE_REHOOK);
             } else if (wp == TIMER_SAVE) {
                 KillTimer(hwnd, TIMER_SAVE);
                 SaveSettings();
@@ -1016,8 +1106,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
 
+        case WM_WTSSESSION_CHANGE:
+            if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT ||
+                wp == WTS_REMOTE_CONNECT || wp == WTS_SESSION_LOGON) {
+                ScheduleWakeRehooks(hwnd);
+            }
+            break;
+
         case WM_POWERBROADCAST:
-            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) Engine::Rehook();
+            if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND ||
+                wp == PBT_APMRESUMECRITICAL) {
+                ScheduleWakeRehooks(hwnd);
+            } else if (wp == PBT_POWERSETTINGCHANGE && lp) {
+                const POWERBROADCAST_SETTING* ps = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
+                if (IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState) &&
+                    ps->DataLength >= sizeof(DWORD) &&
+                    *reinterpret_cast<const DWORD*>(ps->Data) != 0) {
+                    ScheduleWakeRehooks(hwnd);
+                }
+            }
             break;
 
         case WM_CLOSE:
@@ -1026,6 +1133,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_SAVE);
+            KillTimer(hwnd, TIMER_WAKE_REHOOK);
+            UnregisterHealthNotifications(hwnd);
             if (!g_noSave) SaveSettings();
             Engine::Stop();
             TrayRemove();
@@ -1162,8 +1271,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         MessageBoxW(hwnd, L"Could not install the mouse hook. ClickGuard cannot filter clicks.",
                     L"ClickGuard", MB_ICONERROR);
     }
-    SetTimer(hwnd, TIMER_REFRESH, 400, nullptr);
-    SetTimer(hwnd, TIMER_REHOOK, 5 * 60 * 1000, nullptr);
+    SetTimer(hwnd, TIMER_REFRESH, 300, nullptr);
+    SetTimer(hwnd, TIMER_REHOOK, 60 * 1000, nullptr);
 
     if (!argTray) {
         ShowWindow(hwnd, SW_SHOW);

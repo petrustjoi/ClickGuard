@@ -13,7 +13,9 @@ Grab `ClickGuard.exe` (or `ClickGuard-win64.zip`) for **Windows 10/11 64-bit** f
   The cost is that every release lands about 80 ms late, which most people don't notice.
 - With drag-safe **off**, only the bounce press and its release are blocked. Releases aren't delayed, but a bounce
   during a drag can still drop the item.
+- **Alt + Click bypass**: when `Alt` is held (for example, in-game pings in Dota 2), button releases pass through immediately with zero added delay while post-click bounces are still blocked.
 - Each button can be turned on or off separately (Left / Right / Middle). Movement and the scroll wheel are never touched.
+- **Self-healing hook**: ClickGuard disables Windows background power throttling, monitors cursor activity, and automatically re-registers its mouse hook after sleep, Modern Standby, monitor wake, lock screen, or long idle periods.
 
 ## Usage
 - Run `ClickGuard.exe` to open the settings window. Closing the window hides it to the tray; it keeps running there.

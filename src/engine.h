@@ -22,6 +22,7 @@ bool Start();                 // install hook on a dedicated high-priority threa
 void Stop();                  // flush pending releases and unhook
 void Apply(const Config& c);  // thread-safe, takes effect immediately
 void Rehook();                // re-register hook (after resume / periodically)
+void CheckHealth();           // detect silent unhooking / desktop return and self-heal
 LONG BlockedCount();
 void ResetCount();
 

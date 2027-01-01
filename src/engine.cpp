@@ -8,11 +8,16 @@
 //   physical DOWN  -> if pending and < T ms since that UP: it's a bounce.
 //                     swallow DOWN and forget the pending UP  => the button is
 //                     seen as continuously held, so drags keep going.
-//   timer expires  -> replay the held UP with SendInput.
+//   timer expires  -> replay the held UP with SendInput and record lastUp = upTime.
+// Alt + Click bypass (for games like Dota 2 that trigger pings on Alt+LMB UP):
+//   when Alt is held at button DOWN or UP, releases pass natively with 0 ms delay
+//   and zero SendInput, while post-release bounces < T ms are still swallowed.
 // Instant algorithm: a DOWN that arrives < T ms after the last UP is swallowed
 // together with its matching UP (zero added latency, but a bounce during a
 // drag can still drop the item).
 #include "engine.h"
+
+#include <climits>
 
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -27,8 +32,20 @@ namespace {
 const ULONG_PTR kTag = 0x474B4C43;  // "CLKG" marks our own injected events
 enum { WM_ENGINE_FLUSH = WM_APP + 1, WM_ENGINE_REHOOK };
 
+struct PowerThrottlingState {
+    ULONG Version;
+    ULONG ControlMask;
+    ULONG StateMask;
+};
+constexpr ULONG kPowerThrottlingVersion = 1;
+constexpr ULONG kPowerThrottlingExecSpeed = 0x1;
+constexpr ULONG kPowerThrottlingIgnoreTimerRes = 0x4;
+constexpr int   kProcessPowerThrottling = 4;
+constexpr int   kThreadPowerThrottling = 3;
+
 volatile LONG g_enabled = 1, g_threshold = 80, g_buttons = BTN_LEFT, g_dragSafe = 1;
 volatile LONG g_blocked = 0;
+volatile LONG g_hookSeq = 0;
 
 HANDLE g_thread = nullptr;
 DWORD  g_threadId = 0;
@@ -36,16 +53,48 @@ HHOOK  g_hook = nullptr;
 HANDLE g_timer = nullptr;
 
 struct Btn {
-    bool  pending = false;   // a physical UP is being held back
-    DWORD upTime = 0;        // timestamp of the held UP
-    DWORD lastUp = 0;        // instant mode: last physical UP
-    bool  haveLastUp = false;
-    bool  swallowUp = false; // instant mode: eat the UP of a blocked bounce
+    bool      pending = false;        // physical UP held back (drag-safe)
+    ULONGLONG upTime = 0;             // GetTickCount64() of held physical UP
+    ULONGLONG lastUp = 0;             // GetTickCount64() of last completed physical UP
+    bool      haveLastUp = false;
+    bool      swallowUp = false;      // eat matching UP of a blocked bounce DOWN
+    bool      instantRelease = false; // true when press began with Alt held (or !dragSafe)
 };
 Btn g_b[3];
 
-const DWORD kUp[3]   = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
-const DWORD kDown[3] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN};
+const DWORD kUp[3] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
+
+void DisableProcessPowerThrottling() {
+    typedef BOOL(WINAPI * SetProcInfoFn)(HANDLE, int, LPVOID, DWORD);
+    auto fn = reinterpret_cast<SetProcInfoFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"));
+    if (!fn) return;
+    PowerThrottlingState st = {
+        kPowerThrottlingVersion,
+        kPowerThrottlingExecSpeed | kPowerThrottlingIgnoreTimerRes,
+        0
+    };
+    fn(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st));
+}
+
+void DisableThreadPowerThrottling() {
+    typedef BOOL(WINAPI * SetThreadInfoFn)(HANDLE, int, LPVOID, DWORD);
+    auto fn = reinterpret_cast<SetThreadInfoFn>(
+        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadInformation"));
+    if (!fn) return;
+    PowerThrottlingState st = {
+        kPowerThrottlingVersion,
+        kPowerThrottlingExecSpeed | kPowerThrottlingIgnoreTimerRes,
+        0
+    };
+    fn(GetCurrentThread(), kThreadPowerThrottling, &st, sizeof(st));
+}
+
+bool IsAltDown() {
+    return ((GetAsyncKeyState(VK_MENU) |
+             GetAsyncKeyState(VK_LMENU) |
+             GetAsyncKeyState(VK_RMENU)) & 0x8000) != 0;
+}
 
 void Fill(INPUT& in, DWORD flags) {
     ZeroMemory(&in, sizeof(in));
@@ -56,16 +105,17 @@ void Fill(INPUT& in, DWORD flags) {
 
 void ArmTimer() {
     if (!g_timer) return;
-    const DWORD now = GetTickCount();
-    const LONG thr = g_threshold;
-    LONG best = -1;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG thr = (ULONGLONG)g_threshold;
+    bool have = false;
+    ULONGLONG best = 0;
     for (auto& b : g_b) {
         if (!b.pending) continue;
-        LONG remain = (LONG)(b.upTime + (DWORD)thr - now);
-        if (remain < 0) remain = 0;
-        if (best < 0 || remain < best) best = remain;
+        const ULONGLONG elapsed = now - b.upTime;
+        const ULONGLONG remain = (elapsed >= thr) ? 0 : (thr - elapsed);
+        if (!have || remain < best) { best = remain; have = true; }
     }
-    if (best < 0) { CancelWaitableTimer(g_timer); return; }
+    if (!have) { CancelWaitableTimer(g_timer); return; }
     LARGE_INTEGER due;
     due.QuadPart = -((LONGLONG)best * 10000LL) - 1;  // relative, 100 ns units
     SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE);
@@ -75,18 +125,31 @@ void ArmTimer() {
 void Flush(bool all) {
     INPUT ins[3];
     UINT n = 0;
-    const DWORD now = GetTickCount();
-    const LONG thr = g_threshold;
+    const ULONGLONG now = GetTickCount64();
+    const ULONGLONG thr = (ULONGLONG)g_threshold;
     for (int i = 0; i < 3; ++i) {
         Btn& b = g_b[i];
         if (!b.pending) continue;
-        if (all || (LONG)(now - b.upTime) >= thr) {
+        if (all || (now - b.upTime) >= thr) {
             Fill(ins[n++], kUp[i]);
             b.pending = false;
+            b.lastUp = b.upTime;
+            b.haveLastUp = true;
         }
     }
     if (n) SendInput(n, ins, sizeof(INPUT));
     ArmTimer();
+}
+
+LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp);
+
+// Never unhook the active hook unless the replacement succeeded.
+bool InstallOrReplaceHook() {
+    HHOOK nh = SetWindowsHookExW(WH_MOUSE_LL, HookProc, GetModuleHandleW(nullptr), 0);
+    if (!nh) return g_hook != nullptr;
+    if (g_hook) UnhookWindowsHookEx(g_hook);
+    g_hook = nh;
+    return true;
 }
 
 LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
@@ -96,6 +159,9 @@ LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
     // Never touch synthetic input (ours or other tools').
     if (m->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
         return CallNextHookEx(g_hook, code, wp, lp);
+
+    // Physical mouse heartbeat for CheckHealth() watchdog.
+    g_hookSeq = g_hookSeq + 1;
 
     int idx = -1;
     bool down = false;
@@ -112,90 +178,132 @@ LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
     if (!g_enabled || !(g_buttons & (1u << idx)))
         return CallNextHookEx(g_hook, code, wp, lp);
 
-    const DWORD thr = (DWORD)g_threshold;
-    const DWORD t = m->time;
+    const ULONGLONG thr = (ULONGLONG)g_threshold;
+    const ULONGLONG now = GetTickCount64();
     Btn& b = g_b[idx];
 
-    if (g_dragSafe) {
-        if (down) {
-            if (b.pending) {
-                b.pending = false;
-                if ((DWORD)(t - b.upTime) < thr) {
-                    // Bounce: drop both the held release and this press.
-                    InterlockedIncrement(&g_blocked);
-                    ArmTimer();
-                    return 1;
-                }
-                // Timer was late: deliver release then press, in order.
-                INPUT in[2];
-                Fill(in[0], kUp[idx]);
-                Fill(in[1], kDown[idx]);
-                SendInput(2, in, sizeof(INPUT));
+    if (down) {
+        if (b.pending) {
+            b.pending = false;
+            b.lastUp = b.upTime;
+            b.haveLastUp = true;
+            if ((now - b.upTime) < thr) {
+                // Bounce during held drag-safe release: drop both UP and DOWN.
+                InterlockedIncrement(&g_blocked);
                 ArmTimer();
                 return 1;
             }
-            // Keep event order if another button still has a held release.
-            INPUT ins[4];
+            // Timer was late: flush this and any other pending UP before native DOWN.
+            INPUT ins[3];
             UINT n = 0;
-            for (int i = 0; i < 3; ++i)
-                if (g_b[i].pending) { Fill(ins[n++], kUp[i]); g_b[i].pending = false; }
-            if (n) {
-                Fill(ins[n++], kDown[idx]);
-                SendInput(n, ins, sizeof(INPUT));
-                ArmTimer();
-                return 1;
+            Fill(ins[n++], kUp[idx]);
+            for (int i = 0; i < 3; ++i) {
+                if (i != idx && g_b[i].pending) {
+                    Fill(ins[n++], kUp[i]);
+                    g_b[i].pending = false;
+                    g_b[i].lastUp = g_b[i].upTime;
+                    g_b[i].haveLastUp = true;
+                }
             }
+            SendInput(n, ins, sizeof(INPUT));
+            ArmTimer();
+            b.swallowUp = false;
+            b.instantRelease = !g_dragSafe || IsAltDown();
             return CallNextHookEx(g_hook, code, wp, lp);
         }
-        // UP: hold it back.
-        if (b.pending) return CallNextHookEx(g_hook, code, wp, lp);
-        b.pending = true;
-        b.upTime = t;
-        ArmTimer();
-        return 1;
-    }
 
-    // Instant mode.
-    if (down) {
-        if (b.haveLastUp && (DWORD)(t - b.lastUp) < thr) {
+        if (b.haveLastUp && (now - b.lastUp) < thr) {
+            // Post-release bounce (Instant mode, Alt+Click, or after Flush).
             b.swallowUp = true;
             InterlockedIncrement(&g_blocked);
             return 1;
         }
+
+        // Preserve cross-button event order if another button still holds a release.
+        INPUT ins[3];
+        UINT n = 0;
+        for (int i = 0; i < 3; ++i) {
+            if (i != idx && g_b[i].pending) {
+                Fill(ins[n++], kUp[i]);
+                g_b[i].pending = false;
+                g_b[i].lastUp = g_b[i].upTime;
+                g_b[i].haveLastUp = true;
+            }
+        }
+        if (n) {
+            SendInput(n, ins, sizeof(INPUT));
+            ArmTimer();
+        }
+        b.swallowUp = false;
+        b.instantRelease = !g_dragSafe || IsAltDown();
         return CallNextHookEx(g_hook, code, wp, lp);
     }
-    b.lastUp = t;
-    b.haveLastUp = true;
-    if (b.swallowUp) { b.swallowUp = false; return 1; }
-    return CallNextHookEx(g_hook, code, wp, lp);
+
+    // Physical UP.
+    if (b.swallowUp) {
+        b.swallowUp = false;
+        b.lastUp = now;
+        b.haveLastUp = true;
+        return 1;
+    }
+
+    if (!g_dragSafe || b.instantRelease || IsAltDown()) {
+        b.instantRelease = false;
+        if (b.pending) {
+            b.pending = false;
+            ArmTimer();
+        }
+        b.lastUp = now;
+        b.haveLastUp = true;
+        return CallNextHookEx(g_hook, code, wp, lp);
+    }
+
+    // Drag-safe mode: hold release briefly so mid-drag bounces stay pressed.
+    if (b.pending) return CallNextHookEx(g_hook, code, wp, lp);
+    b.pending = true;
+    b.upTime = now;
+    ArmTimer();
+    return 1;
 }
 
 DWORD WINAPI HookThread(LPVOID ready) {
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);  // create message queue
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    DisableThreadPowerThrottling();
 
     g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                      TIMER_ALL_ACCESS);
     if (!g_timer) g_timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
 
-    g_hook = SetWindowsHookExW(WH_MOUSE_LL, HookProc, GetModuleHandleW(nullptr), 0);
+    InstallOrReplaceHook();
     SetEvent((HANDLE)ready);
 
     for (;;) {
-        DWORD r = MsgWaitForMultipleObjectsEx(1, &g_timer, INFINITE, QS_ALLINPUT,
+        const DWORD waitMs = g_hook ? 30000 : 500;
+        DWORD r = MsgWaitForMultipleObjectsEx(1, &g_timer, waitMs, QS_ALLINPUT,
                                               MWMO_INPUTAVAILABLE);
-        if (r == WAIT_OBJECT_0) Flush(false);
+        if (r == WAIT_OBJECT_0) {
+            Flush(false);
+        } else if (r == WAIT_TIMEOUT) {
+            // Keep hook thread pages warm across long idle periods; retry if unhooked.
+            volatile bool touch = g_b[0].pending;
+            (void)touch;
+            if (!g_hook) InstallOrReplaceHook();
+        }
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) goto done;
             if (msg.message == WM_ENGINE_FLUSH) {
                 Flush(true);
-                for (auto& b : g_b) { b.swallowUp = false; b.haveLastUp = false; }
+                for (auto& b : g_b) {
+                    b.swallowUp = false;
+                    b.haveLastUp = false;
+                    b.instantRelease = false;
+                }
                 continue;
             }
             if (msg.message == WM_ENGINE_REHOOK) {
-                if (g_hook) UnhookWindowsHookEx(g_hook);
-                g_hook = SetWindowsHookExW(WH_MOUSE_LL, HookProc, GetModuleHandleW(nullptr), 0);
+                InstallOrReplaceHook();
                 continue;
             }
             DispatchMessageW(&msg);
@@ -214,6 +322,7 @@ done:
 
 bool Start() {
     if (g_thread) return true;
+    DisableProcessPowerThrottling();
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, HookThread, ready, 0, &g_threadId);
     if (!g_thread) { CloseHandle(ready); return false; }
@@ -244,6 +353,37 @@ void Apply(const Config& c) {
 
 void Rehook() {
     if (g_thread) PostThreadMessageW(g_threadId, WM_ENGINE_REHOOK, 0, 0);
+}
+
+void CheckHealth() {
+    if (!g_thread) return;
+    static POINT lastPt = {LONG_MIN, LONG_MIN};
+    static LONG lastSeq = 0;
+    static bool wasInaccessible = false;
+    static ULONGLONG lastRehookMs = 0;
+
+    POINT pt = {};
+    if (!GetCursorPos(&pt)) {
+        wasInaccessible = true;
+        return;
+    }
+    const LONG seq = g_hookSeq;
+    bool needRehook = false;
+    if (wasInaccessible) {
+        wasInaccessible = false;
+        needRehook = true;
+    } else if (lastPt.x != LONG_MIN && (pt.x != lastPt.x || pt.y != lastPt.y) && seq == lastSeq) {
+        needRehook = true;
+    }
+    lastPt = pt;
+    lastSeq = seq;
+    if (needRehook) {
+        const ULONGLONG now = GetTickCount64();
+        if (now - lastRehookMs >= 500) {
+            lastRehookMs = now;
+            Rehook();
+        }
+    }
 }
 
 LONG BlockedCount() { return g_blocked; }
