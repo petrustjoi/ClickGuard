@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install cross-compiler and icon dependencies
         run: |
@@ -51,12 +51,19 @@ jobs:
               dist/ClickGuard-win64.zip \
               dist/SHA256SUMS.txt \
               --clobber
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            gh release create "$TAG" \
+              dist/ClickGuard.exe \
+              dist/ClickGuard-win64.zip \
+              dist/SHA256SUMS.txt \
+              --title "ClickGuard $TAG" \
+              --generate-notes
           else
             gh release create "$TAG" \
               dist/ClickGuard.exe \
               dist/ClickGuard-win64.zip \
               dist/SHA256SUMS.txt \
-              --target "${{ github.sha }}" \
+              --target "${{ github.ref_name }}" \
               --title "ClickGuard $TAG" \
               --generate-notes
           fi

@@ -18,7 +18,9 @@ q 'HKCU\\Software\\ClickGuard' Buttons Buttons
 echo '== click Install'
 click 705 769; sleep 6
 echo '-- files:'; ls \"\$INST\"
-echo '-- run key:'; q 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' ClickGuard ClickGuard
+echo '-- startup (task or run key):'
+find \"\$WINEPREFIX/drive_c/windows/system32\" -maxdepth 2 -iname 'ClickGuard*' 2>/dev/null | grep . || true
+q 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' ClickGuard ClickGuard || true
 echo '-- uninstall entry:'; q 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ClickGuard' '' 'DisplayName|UninstallString'
 echo '-- processes:'; ps -eo args | grep -i 'clickguard.exe' | grep -v grep
 import -window root /tmp/e2e_installed.png
@@ -26,6 +28,7 @@ echo '== run --uninstall (as Apps & features would)'
 wine \"\$INST/ClickGuard.exe\" --uninstall & sleep 6
 xdotool key y; sleep 2; xdotool key Return; sleep 8
 echo '-- files after:'; ls \"\$INST\" 2>&1
+echo '-- tasks after:'; find \"\$WINEPREFIX/drive_c/windows/system32\" -maxdepth 2 -iname 'ClickGuard*' 2>/dev/null | grep . || echo none
 echo '-- run key after:'; q 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' ClickGuard ClickGuard || echo none
 echo '-- uninstall entry after:'; q 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ClickGuard' '' DisplayName || echo none
 echo '-- processes after:'; ps -eo args | grep -i 'clickguard.exe' | grep -v grep || echo none

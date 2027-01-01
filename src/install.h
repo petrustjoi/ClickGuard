@@ -26,5 +26,6 @@ void RemoveFiles();
 
 bool GetStartup();
 void SetStartup(bool on);
+void MigrateLegacyStartup();
 
 }  // namespace Inst

@@ -29,7 +29,7 @@ const wchar_t* kMutex = L"Local\\ClickGuard.SingleInstance";
 const wchar_t* kSettingsKey = L"Software\\ClickGuard";
 
 enum { WM_TRAY = WM_APP + 10, WM_APP_SHOW, WM_APP_EXIT };
-enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_REHOOK, TIMER_SAVE };
+enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_REHOOK, TIMER_SAVE, TIMER_TRAY_RETRY };
 
 enum Id {
     ID_NONE = 0, ID_MASTER, ID_SLIDER,
@@ -389,11 +389,17 @@ void TrayAdd() {
     g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     g_nid.uCallbackMessage = WM_TRAY;
     g_nid.hIcon = S.enabled ? g_icoTray : g_icoTrayPaused;
-    lstrcpynW(g_nid.szTip, L"ClickGuard", ARRAYSIZE(g_nid.szTip));
+    swprintf(g_nid.szTip, ARRAYSIZE(g_nid.szTip), L"ClickGuard \x2014 %ls\n%d ms \x00B7 %ls blocked",
+             S.enabled ? L"Active" : L"Paused", S.threshold,
+             Thousands(Engine::BlockedCount()).c_str());
     g_trayAdded = Shell_NotifyIconW(NIM_ADD, &g_nid) != FALSE;
-    g_nid.uVersion = NOTIFYICON_VERSION_4;
-    Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
-    UpdateTray();
+    if (g_trayAdded) {
+        g_nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &g_nid);
+        if (g_hwnd) KillTimer(g_hwnd, TIMER_TRAY_RETRY);
+    } else if (g_hwnd) {
+        SetTimer(g_hwnd, TIMER_TRAY_RETRY, 1500, nullptr);
+    }
 }
 
 void TrayRemove() {
@@ -957,6 +963,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (wp == TIMER_SAVE) {
                 KillTimer(hwnd, TIMER_SAVE);
                 SaveSettings();
+            } else if (wp == TIMER_TRAY_RETRY) {
+                if (!g_trayAdded) TrayAdd();
+                else KillTimer(hwnd, TIMER_TRAY_RETRY);
             }
             return 0;
 
@@ -1085,13 +1094,26 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         return rc;
     }
 
+    // Start mouse chatter protection immediately (before GDI+, fonts, window, or tray IPC).
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    LoadSettings();
+    const bool hookOk = Engine::Start();
+    {
+        Engine::Config ec;
+        ec.enabled = S.enabled;
+        ec.thresholdMs = S.threshold;
+        ec.buttons = S.buttons;
+        ec.dragSafe = S.dragSafe;
+        Engine::Apply(ec);
+    }
+
     ULONG_PTR gdipToken;
     GdiplusStartupInput gsi;
     GdiplusStartup(&gdipToken, &gsi, nullptr);
 
-    LoadSettings();
     LoadPalette();
     CreateFonts();
+    Inst::MigrateLegacyStartup();
     RefreshInstallState();
     WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
 
@@ -1117,6 +1139,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     HWND hwnd = CreateWindowExW(exStyle, kClass, L"ClickGuard", style, CW_USEDEFAULT, CW_USEDEFAULT, 100,
                                 100, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return 1;
+    if (WM_TASKBARCREATED) ChangeWindowMessageFilterEx(hwnd, WM_TASKBARCREATED, MSGFLT_ALLOW, nullptr);
 
     // Size for this monitor's DPI and center on the work area.
     UINT dpi = DpiFor(hwnd);
@@ -1135,12 +1158,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     for (int id = 0; id < ID_COUNT; ++id) g_anim[id] = AnimTarget(id);
 
     TrayAdd();
-    if (!Engine::Start()) {
+    if (!hookOk && !argTray) {
         MessageBoxW(hwnd, L"Could not install the mouse hook. ClickGuard cannot filter clicks.",
                     L"ClickGuard", MB_ICONERROR);
     }
-    ApplyAll(false);
-    KillTimer(hwnd, TIMER_SAVE);
     SetTimer(hwnd, TIMER_REFRESH, 400, nullptr);
     SetTimer(hwnd, TIMER_REHOOK, 5 * 60 * 1000, nullptr);
 

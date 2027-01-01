@@ -15,6 +15,6 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 -s -static -static-libgcc -static-libstdc+
   -Wall -Wno-unknown-pragmas \
   src/main.cpp src/engine.cpp src/install.cpp build/app.res.o \
   -o dist/ClickGuard.exe \
-  -lgdiplus -ldwmapi -lcomctl32 -lshell32 -lole32 -luuid -ladvapi32 -luser32 -lgdi32
+  -lgdiplus -ldwmapi -lcomctl32 -lshell32 -ltaskschd -lole32 -loleaut32 -luuid -ladvapi32 -luser32 -lgdi32
 
 ls -la dist/ClickGuard.exe

@@ -23,6 +23,9 @@ Grab `ClickGuard.exe` (or `ClickGuard-win64.zip`) for **Windows 10/11 64-bit** f
 ## Install / Reinstall / Uninstall (per-user, no admin needed)
 - **Install** copies the exe to `%LOCALAPPDATA%\Programs\ClickGuard`, adds a Start menu shortcut, adds an entry under
   *Settings → Apps → Installed apps*, turns on *Start with Windows*, and restarts from the installed copy.
+- **Instant startup:** *Start with Windows* registers a per-user Task Scheduler logon task (`0s` delay, normal interactive
+  priority, no admin needed) to bypass Windows Explorer's `Run`-key startup delay. Legacy `HKCU\...\Run` entries are
+  migrated automatically (and `Run` is used as a fallback if Task Scheduler is unavailable).
 - **Reinstall** copies the running exe over the installed one (this is how you update) and rebuilds the shortcut, startup and uninstall entries.
 - **Uninstall** removes the startup entry, the shortcut, the Apps entry, your settings and the files. You can also run it from *Installed apps*.
 
