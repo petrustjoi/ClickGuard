@@ -28,8 +28,9 @@ const wchar_t* kClass = L"ClickGuardWnd";
 const wchar_t* kMutex = L"Local\\ClickGuard.SingleInstance";
 const wchar_t* kSettingsKey = L"Software\\ClickGuard";
 
-enum { WM_TRAY = WM_APP + 10, WM_APP_SHOW, WM_APP_EXIT };
-enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_REHOOK, TIMER_SAVE, TIMER_TRAY_RETRY, TIMER_WAKE_REHOOK };
+enum { WM_TRAY = WM_APP + 10, WM_APP_SHOW, WM_APP_EXIT, WM_APP_UPDATER };
+static_assert(WM_APP_EXIT == Inst::kMsgAppExit, "WM_APP_EXIT must match Inst::kMsgAppExit");
+enum { TIMER_ANIM = 1, TIMER_REFRESH, TIMER_SAVE, TIMER_TRAY_RETRY };
 
 #ifndef WM_WTSSESSION_CHANGE
 #define WM_WTSSESSION_CHANGE 0x02B1
@@ -60,13 +61,13 @@ const GUID kGuidConsoleDisplayState = {
 enum Id {
     ID_NONE = 0, ID_MASTER, ID_SLIDER,
     ID_CHIP0, ID_CHIP1, ID_CHIP2, ID_CHIP3, ID_CHIP4, ID_CHIP5,
-    ID_DRAG, ID_PILL_L, ID_PILL_R, ID_PILL_M, ID_STARTUP, ID_RESET,
-    ID_INSTALL, ID_REINSTALL, ID_UNINSTALL, ID_COUNT
+    ID_PILL_L, ID_PILL_R, ID_PILL_M, ID_STARTUP, ID_DRAG, ID_RESET,
+    ID_INSTALL, ID_REINSTALL, ID_UNINSTALL, ID_CHECK_UPDATE, ID_COUNT
 };
 
 enum {
-    CMD_OPEN = 100, CMD_TOGGLE, CMD_DRAG, CMD_STARTUP, CMD_INSTALL, CMD_REINSTALL,
-    CMD_UNINSTALL, CMD_EXIT, CMD_TH_BASE = 1000
+    CMD_OPEN = 100, CMD_TOGGLE, CMD_DRAG, CMD_STARTUP, CMD_CHECK_UPDATE,
+    CMD_INSTALL, CMD_REINSTALL, CMD_UNINSTALL, CMD_EXIT, CMD_TH_BASE = 1000
 };
 
 const REAL W = 460, H = 588;  // client size in DIPs
@@ -91,6 +92,8 @@ struct Palette {
         chip, danger, success, warn;
 } P;
 
+enum class UpdStage { Idle, Checking, Downloading, Installing, UpToDate, Error };
+
 HINSTANCE g_inst;
 HWND g_hwnd;
 HANDLE g_mutex;
@@ -100,21 +103,47 @@ UINT WM_TASKBARCREATED;
 HICON g_icoTray, g_icoTrayPaused, g_icoLarge, g_icoHeader;
 REAL g_scale = 1.0f;
 bool g_dark = true;
-bool g_installed = false, g_fromInstall = false, g_startup = false;
+bool g_installed = false, g_fromInstall = false, g_startup = false, g_updateAvailable = false;
+std::wstring g_installedVer;
 int g_hover = ID_NONE, g_pressed = ID_NONE;
 bool g_dragSlider = false, g_tracking = false;
 bool g_noSave = false;
 LONG g_lastBlocked = -1;
 float g_anim[ID_COUNT];
 
+UpdStage g_updStage = UpdStage::Idle;
+int g_uiUpdPct = -1;
+std::wstring g_uiUpdVer;
+int g_updPct = -1;
+std::wstring g_updVer, g_updPath, g_updErr;
+SRWLOCK g_updLock = SRWLOCK_INIT;
+volatile LONG g_updBusy = 0, g_updCancel = 0;
+HANDLE g_updThread = nullptr;
+
 HMODULE g_wtsMod = nullptr;
 bool g_wtsRegistered = false;
 HPOWERNOTIFY g_suspendNotify = nullptr;
 HPOWERNOTIFY g_displayNotify = nullptr;
-int g_wakeRehooksLeft = 0;
+bool g_displayWasOff = false;
 
 FontFamily *g_famRegular, *g_famSemi;
 Font *fTitle, *fBody, *fSub, *fValue, *fUnit, *fChip, *fStat;
+
+HDC g_bufDc = nullptr;
+HBITMAP g_bufBmp = nullptr;
+HGDIOBJ g_bufOld = nullptr;
+int g_bufW = 0, g_bufH = 0;
+
+void FreeBackbuffer() {
+    if (g_bufDc) {
+        if (g_bufOld) { SelectObject(g_bufDc, g_bufOld); g_bufOld = nullptr; }
+        if (g_bufBmp) { DeleteObject(g_bufBmp); g_bufBmp = nullptr; }
+        DeleteDC(g_bufDc);
+        g_bufDc = nullptr;
+    }
+    g_bufW = 0;
+    g_bufH = 0;
+}
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -216,10 +245,27 @@ void SaveSettings() {
     RegSetDw(L"TrayHintShown", S.trayHintShown);
 }
 
-void RefreshInstallState() {
+bool RefreshInstallState(bool queryStartup = false) {
+    const bool prevInstalled = g_installed;
+    const bool prevFromInstall = g_fromInstall;
+    const bool prevUpdate = g_updateAvailable;
+    const bool prevStartup = g_startup;
+    const std::wstring prevVer = g_installedVer;
+
     g_installed = Inst::IsInstalled();
     g_fromInstall = Inst::RunningFromInstall();
-    g_startup = Inst::GetStartup();
+    if (g_installed) {
+        Inst::Ver iv = Inst::InstalledVersion();
+        g_installedVer = iv.valid ? iv.ToString() : L"";
+        g_updateAvailable = !g_fromInstall && (!iv.valid || Inst::SelfVersion().Compare(iv) > 0);
+    } else {
+        g_installedVer.clear();
+        g_updateAvailable = false;
+    }
+    if (queryStartup) g_startup = Inst::GetStartup();
+    return g_installed != prevInstalled || g_fromInstall != prevFromInstall ||
+           g_updateAvailable != prevUpdate || g_startup != prevStartup ||
+           g_installedVer != prevVer;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,15 +419,22 @@ RectF GetRect(int id) {
     switch (id) {
         case ID_MASTER: return RectF(W - 20 - 50, 28, 50, 28);
         case ID_SLIDER: return RectF(SL_X0 - 10, SL_Y - 14, SL_X1 - SL_X0 + 20, 28);
-        case ID_DRAG: return RowB(0);
-        case ID_STARTUP: return RowB(2);
         case ID_PILL_L:
         case ID_PILL_R:
-        case ID_PILL_M: return RectF(236 + (id - ID_PILL_L) * 64.0f, RowB(1).Y + 16, 58, 28);
+        case ID_PILL_M: return RectF(236 + (id - ID_PILL_L) * 64.0f, RowB(0).Y + 16, 58, 28);
+        case ID_STARTUP: return RowB(1);
+        case ID_DRAG: return RowB(2);
         case ID_RESET: return RectF(362, 474, 60, 28);
-        case ID_INSTALL: return g_installed ? RectF() : RectF(330, 532, 110, 36);
-        case ID_REINSTALL: return g_installed ? RectF(330, 532, 110, 36) : RectF();
-        case ID_UNINSTALL: return g_installed ? RectF(212, 532, 110, 36) : RectF();
+        case ID_INSTALL: return g_installed ? RectF() : RectF(336, 532, 104, 36);
+        case ID_REINSTALL: return g_installed ? RectF(340, 532, 100, 36) : RectF();
+        case ID_UNINSTALL: return g_installed ? RectF(236, 532, 96, 36) : RectF();
+        case ID_CHECK_UPDATE:
+            if (!(g_updateAvailable && g_updStage == UpdStage::Idle) &&
+                (g_updStage == UpdStage::Idle || g_updStage == UpdStage::UpToDate ||
+                 g_updStage == UpdStage::Error)) {
+                return RectF(34, 549, g_installed ? 194.0f : 230.0f, 22.0f);
+            }
+            return RectF();
     }
     return RectF();
 }
@@ -467,9 +520,12 @@ void ApplyAll(bool saveNow = true) {
     c.buttons = S.buttons;
     c.dragSafe = S.dragSafe;
     Engine::Apply(c);
-    if (saveNow) SaveSettings();
-    else SetTimer(g_hwnd, TIMER_SAVE, 400, nullptr);
-    UpdateTray();
+    if (saveNow) {
+        SaveSettings();
+        UpdateTray();
+    } else {
+        SetTimer(g_hwnd, TIMER_SAVE, 400, nullptr);
+    }
     StartAnim();
     Invalidate();
 }
@@ -482,9 +538,9 @@ void SetThreshold(int v, bool saveNow) {
 }
 
 void ShowMain() {
-    RefreshInstallState();
+    RefreshInstallState(false);
     if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
-    else ShowWindow(g_hwnd, SW_SHOW);
+    else if (!IsWindowVisible(g_hwnd)) ShowWindow(g_hwnd, SW_SHOW);
     SetForegroundWindow(g_hwnd);
     Invalidate();
 }
@@ -501,25 +557,59 @@ void HideToTray() {
 
 void QuitApp() { DestroyWindow(g_hwnd); }
 
+bool ResumeEngine() {
+    const bool ok = Engine::Start();
+    Engine::Config ec;
+    ec.enabled = S.enabled;
+    ec.thresholdMs = S.threshold;
+    ec.buttons = S.buttons;
+    ec.dragSafe = S.dragSafe;
+    Engine::Apply(ec);
+    return ok;
+}
+
 void DoInstall() {
-    std::wstring err;
-    bool wasFromInstall = Inst::RunningFromInstall();
-    if (!Inst::Install(err)) {
-        MessageBoxW(g_hwnd, err.c_str(), L"ClickGuard", MB_ICONERROR | MB_OK);
+    const bool wasFromInstall = Inst::RunningFromInstall();
+    const bool wasInstalled = Inst::IsInstalled();
+    // Unhook before replacing files, running COM registration, or spawning the new exe
+    // so Defender scans and IPC never stall the live cursor hook.
+    if (!wasFromInstall) Engine::Stop();
+
+    const Inst::InstallResult res = Inst::InstallOrUpdate(g_hwnd);
+
+    if (res.status == Inst::InstallStatus::Canceled) {
+        if (!wasFromInstall) ResumeEngine();
         return;
     }
-    RefreshInstallState();
-    Invalidate();
+    if (res.status == Inst::InstallStatus::Failed) {
+        if (!wasFromInstall) ResumeEngine();
+        MessageBoxW(g_hwnd, res.message.c_str(), L"ClickGuard Update", MB_ICONERROR | MB_OK);
+        return;
+    }
+    if (res.status == Inst::InstallStatus::StagedReboot) {
+        if (res.rebootInitiated) {
+            QuitApp();
+        } else {
+            if (!wasFromInstall) ResumeEngine();
+            Notify(L"Update waiting for restart",
+                   L"ClickGuard v" APP_VERSION_W L" keeps running now and finishes updating on restart.");
+        }
+        return;
+    }
+
     if (wasFromInstall) {
+        RefreshInstallState(true);
+        Invalidate();
         Notify(L"ClickGuard reinstalled", L"Shortcut, startup and uninstall entries were refreshed.");
         return;
     }
-    // Hand over to the installed copy.
-    Engine::Stop();
+
+    // Hand over to the installed/updated copy (engine is already stopped).
     TrayRemove();
     if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); g_mutex = nullptr; }
     std::wstring exe = Inst::InstalledExe();
-    std::wstring cmd = L"\"" + exe + L"\" --installed";
+    std::wstring flag = (res.wasUpdate || wasInstalled) ? L"--updated" : L"--installed";
+    std::wstring cmd = L"\"" + exe + L"\" " + flag;
     std::wstring dir = Inst::InstallDir();
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
@@ -533,10 +623,10 @@ void DoInstall() {
     }
     // Could not launch the installed copy: keep running here.
     g_mutex = CreateMutexW(nullptr, TRUE, kMutex);
-    Engine::Start();
-    ApplyAll();
+    ResumeEngine();
+    UpdateTray();
     TrayAdd();
-    MessageBoxW(g_hwnd, L"ClickGuard was installed, but the installed copy could not be started.",
+    MessageBoxW(g_hwnd, L"ClickGuard was updated, but the installed copy could not be started.",
                 L"ClickGuard", MB_ICONWARNING);
 }
 
@@ -562,6 +652,151 @@ void DoUninstall() {
     QuitApp();
 }
 
+void UpdaterProgressCb(bool downloading, const std::wstring& verStr, int percent, void* user) {
+    HWND hwnd = reinterpret_cast<HWND>(user);
+    AcquireSRWLockExclusive(&g_updLock);
+    g_updVer = verStr;
+    g_updPct = percent;
+    ReleaseSRWLockExclusive(&g_updLock);
+    if (hwnd) PostMessageW(hwnd, WM_APP_UPDATER, 0, downloading ? 1 : 0);
+}
+
+DWORD WINAPI UpdaterThreadProc(LPVOID param) {
+    HWND hwnd = reinterpret_cast<HWND>(param);
+    Inst::OnlineUpdateResult res =
+        Inst::CheckAndDownloadGitHubUpdate(UpdaterProgressCb, hwnd, &g_updCancel);
+    AcquireSRWLockExclusive(&g_updLock);
+    g_updVer = res.remoteVer.valid ? res.remoteVer.ToString() : L"";
+    g_updPath = res.downloadedExe;
+    g_updErr = res.error;
+    ReleaseSRWLockExclusive(&g_updLock);
+    if (g_updCancel == 0 && hwnd)
+        PostMessageW(hwnd, WM_APP_UPDATER, 1, (LPARAM)res.status);
+    InterlockedExchange(&g_updBusy, 0);
+    return 0;
+}
+
+void StartOnlineUpdate() {
+    if (InterlockedCompareExchange(&g_updBusy, 1, 0) != 0) return;
+    if (g_updThread) {
+        CloseHandle(g_updThread);
+        g_updThread = nullptr;
+    }
+    InterlockedExchange(&g_updCancel, 0);
+    AcquireSRWLockExclusive(&g_updLock);
+    g_updPct = -1;
+    g_updVer.clear();
+    g_updPath.clear();
+    g_updErr.clear();
+    ReleaseSRWLockExclusive(&g_updLock);
+    g_uiUpdPct = -1;
+    g_uiUpdVer.clear();
+    g_updStage = UpdStage::Checking;
+    Invalidate();
+
+    g_updThread = CreateThread(nullptr, 0, UpdaterThreadProc, g_hwnd, 0, nullptr);
+    if (!g_updThread) {
+        InterlockedExchange(&g_updBusy, 0);
+        g_updStage = UpdStage::Error;
+        Invalidate();
+    }
+}
+
+void OnUpdaterMessage(HWND hwnd, WPARAM wp, LPARAM lp) {
+    if (wp == 0) {
+        AcquireSRWLockShared(&g_updLock);
+        g_uiUpdVer = g_updVer;
+        g_uiUpdPct = g_updPct;
+        ReleaseSRWLockShared(&g_updLock);
+        g_updStage = (lp != 0) ? UpdStage::Downloading : UpdStage::Checking;
+        Invalidate();
+        return;
+    }
+
+    std::wstring ver, path, err;
+    AcquireSRWLockShared(&g_updLock);
+    ver = g_updVer;
+    path = g_updPath;
+    err = g_updErr;
+    ReleaseSRWLockShared(&g_updLock);
+
+    const auto st = static_cast<Inst::OnlineCheckStatus>(lp);
+    if (st == Inst::OnlineCheckStatus::Canceled) {
+        g_updStage = UpdStage::Idle;
+        Invalidate();
+        return;
+    }
+    if (st == Inst::OnlineCheckStatus::UpToDate) {
+        g_updStage = UpdStage::UpToDate;
+        Invalidate();
+        Notify(L"ClickGuard is up to date",
+               L"You are running the latest version (v" APP_VERSION_W L").");
+        return;
+    }
+    if (st == Inst::OnlineCheckStatus::Failed) {
+        g_updStage = UpdStage::Error;
+        Invalidate();
+        MessageBoxW(hwnd, err.empty() ? L"Could not check for updates on GitHub." : err.c_str(),
+                    L"ClickGuard Update Check", MB_ICONWARNING | MB_OK);
+        return;
+    }
+
+    // Downloaded: shut down hook/tray cleanly and hand off to the new exe.
+    g_uiUpdVer = ver;
+    g_updStage = UpdStage::Installing;
+    Invalidate();
+    UpdateWindow(hwnd);
+
+    SaveSettings();
+    Engine::Stop();
+    TrayRemove();
+    if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); g_mutex = nullptr; }
+
+    size_t slash = path.find_last_of(L'\\');
+    std::wstring dir = (slash == std::wstring::npos) ? L"" : path.substr(0, slash);
+    std::wstring cmd =
+        L"\"" + path + L"\" --apply-update " + std::to_wstring(GetCurrentProcessId());
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(path.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr,
+                       dir.empty() ? nullptr : dir.c_str(), &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        QuitApp();
+        return;
+    }
+
+    // Policy fallback: if running from %TEMP% is blocked, install directly from this process.
+    Inst::InstallResult ir = Inst::InstallFromFile(path, hwnd);
+    if (ir.status == Inst::InstallStatus::UpdatedLive) {
+        std::wstring dst = Inst::InstalledExe();
+        std::wstring dstDir = Inst::InstallDir();
+        std::wstring dstCmd = L"\"" + dst + L"\" --updated";
+        STARTUPINFOW si2 = {sizeof(si2)};
+        PROCESS_INFORMATION pi2 = {};
+        if (CreateProcessW(dst.c_str(), &dstCmd[0], nullptr, nullptr, FALSE, 0, nullptr,
+                           dstDir.c_str(), &si2, &pi2)) {
+            AllowSetForegroundWindow(pi2.dwProcessId);
+            CloseHandle(pi2.hThread);
+            CloseHandle(pi2.hProcess);
+            QuitApp();
+            return;
+        }
+    }
+
+    g_mutex = CreateMutexW(nullptr, TRUE, kMutex);
+    ResumeEngine();
+    TrayAdd();
+    UpdateTray();
+    g_updStage = UpdStage::Error;
+    Invalidate();
+    MessageBoxW(hwnd,
+                ir.message.empty() ? L"Update downloaded, but could not start the installer."
+                                   : ir.message.c_str(),
+                L"ClickGuard Update", MB_ICONERROR | MB_OK);
+}
+
 void OnClick(int id) {
     if (id >= ID_CHIP0 && id <= ID_CHIP5) { SetThreshold(kChips[id - ID_CHIP0], true); return; }
     switch (id) {
@@ -580,11 +815,12 @@ void OnClick(int id) {
         case ID_INSTALL:
         case ID_REINSTALL: DoInstall(); break;
         case ID_UNINSTALL: DoUninstall(); break;
+        case ID_CHECK_UPDATE: StartOnlineUpdate(); break;
     }
 }
 
 void ShowTrayMenu() {
-    RefreshInstallState();
+    RefreshInstallState(true);
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, CMD_OPEN, L"Open ClickGuard");
     SetMenuDefaultItem(m, CMD_OPEN, FALSE);
@@ -605,11 +841,13 @@ void ShowTrayMenu() {
                     Fmt(L"Custom: %ld ms", S.threshold).c_str());
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR)th, Fmt(L"Threshold  (%ld ms)", S.threshold).c_str());
-    AppendMenuW(m, MF_STRING | (S.dragSafe ? MF_CHECKED : 0), CMD_DRAG, L"Drag-safe mode");
     AppendMenuW(m, MF_STRING | (g_startup ? MF_CHECKED : 0), CMD_STARTUP, L"Start with Windows");
+    AppendMenuW(m, MF_STRING | (S.dragSafe ? MF_CHECKED : 0), CMD_DRAG, L"Drag-safe mode");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, CMD_CHECK_UPDATE, L"Check update on GitHub");
     if (g_installed) {
-        AppendMenuW(m, MF_STRING, CMD_REINSTALL, L"Reinstall");
+        const wchar_t* actLabel = g_updateAvailable ? L"Update to v" APP_VERSION_W : L"Reinstall";
+        AppendMenuW(m, MF_STRING, CMD_REINSTALL, actLabel);
         AppendMenuW(m, MF_STRING, CMD_UNINSTALL, L"Uninstall\x2026");
     } else {
         AppendMenuW(m, MF_STRING, CMD_INSTALL, L"Install");
@@ -633,6 +871,7 @@ void OnCommand(int cmd) {
         case CMD_TOGGLE: OnClick(ID_MASTER); break;
         case CMD_DRAG: OnClick(ID_DRAG); break;
         case CMD_STARTUP: OnClick(ID_STARTUP); break;
+        case CMD_CHECK_UPDATE: ShowMain(); StartOnlineUpdate(); break;
         case CMD_INSTALL: DoInstall(); break;
         case CMD_REINSTALL: DoInstall(); break;
         case CMD_UNINSTALL: DoUninstall(); break;
@@ -707,16 +946,26 @@ void DrawButton(Graphics& g, const RectF& r, const std::wstring& label, int kind
 }
 
 void Paint(HDC hdc) {
+    if (IsIconic(g_hwnd)) return;
     RECT rc;
     GetClientRect(g_hwnd, &rc);
     int pw = rc.right, ph = rc.bottom;
     if (pw <= 0 || ph <= 0) return;
 
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, pw, ph);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    if (!g_bufDc || !g_bufBmp || pw != g_bufW || ph != g_bufH) {
+        FreeBackbuffer();
+        g_bufDc = CreateCompatibleDC(hdc);
+        g_bufBmp = g_bufDc ? CreateCompatibleBitmap(hdc, pw, ph) : nullptr;
+        if (!g_bufDc || !g_bufBmp) {
+            FreeBackbuffer();
+            return;
+        }
+        g_bufOld = SelectObject(g_bufDc, g_bufBmp);
+        g_bufW = pw;
+        g_bufH = ph;
+    }
     {
-        Graphics g(mem);
+        Graphics g(g_bufDc);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(PixelOffsetModeHalf);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -799,16 +1048,15 @@ void Paint(HDC hdc) {
         }
         struct RowInfo { int id; const wchar_t* title; const wchar_t* sub; };
         RowInfo rows[3] = {
-            {ID_DRAG, L"Drag-safe mode", L"Hold releases briefly so drags never drop"},
             {0, L"Protected buttons", L"Filter chatter on these"},
             {ID_STARTUP, L"Start with Windows", L"Run quietly in the tray after sign-in"},
+            {ID_DRAG, L"Drag-safe mode", L"Hold releases briefly so drags never drop"},
         };
         for (int i = 0; i < 3; ++i) {
             RectF r = RowB(i);
             if (rows[i].id && g_hover == rows[i].id) {
                 SolidBrush hb(P.hover);
                 RectF hr(r.X + 6, r.Y + 5, r.Width - 12, r.Height - 10);
-                if (i == 0) hr.Y += 0;
                 FillRound(g, hr, 10, hb);
             }
             Text(g, rows[i].title, fBody, P.text, 38, r.Y + 12);
@@ -834,28 +1082,83 @@ void Paint(HDC hdc) {
 
         // ---- Footer ---------------------------------------------------------
         {
-            Color dc = g_installed ? P.success : P.warn;
+            Color dc = !g_installed ? P.warn : (g_updateAvailable ? P.accent : P.success);
+            std::wstring t1, t2;
+            const bool linkActive = GetRect(ID_CHECK_UPDATE).Width > 0;
+            Color subCol = P.muted;
+
+            if (!g_installed) {
+                t1 = L"Portable \x00B7 v" APP_VERSION_W;
+            } else if (g_updateAvailable && g_updStage == UpdStage::Idle) {
+                t1 = L"Update to v" APP_VERSION_W;
+            } else if (g_fromInstall) {
+                t1 = L"Installed \x00B7 v" APP_VERSION_W;
+            } else {
+                t1 = L"Portable \x00B7 v" APP_VERSION_W;
+            }
+
+            switch (g_updStage) {
+                case UpdStage::Checking:
+                    dc = P.accent;
+                    t2 = L"Checking GitHub";
+                    break;
+                case UpdStage::Downloading:
+                    dc = P.accent;
+                    t2 = (g_uiUpdPct >= 0)
+                             ? (L"Downloading v" + g_uiUpdVer + L" \x00B7 " +
+                                std::to_wstring(g_uiUpdPct) + L"%")
+                             : (L"Downloading v" + g_uiUpdVer);
+                    break;
+                case UpdStage::Installing:
+                    dc = P.accent;
+                    t2 = L"Installing v" + g_uiUpdVer;
+                    break;
+                case UpdStage::UpToDate:
+                    dc = P.success;
+                    t2 = L"Up to date \x00B7 Check again";
+                    break;
+                case UpdStage::Error:
+                    dc = P.warn;
+                    t2 = L"Check failed \x00B7 Retry";
+                    break;
+                case UpdStage::Idle:
+                    if (g_updateAvailable) {
+                        t2 = g_installedVer.empty() ? L"Old version installed"
+                                                    : (L"Installed: v" + g_installedVer);
+                    } else {
+                        t2 = L"Check update on GitHub";
+                    }
+                    break;
+            }
+
             SolidBrush dot(dc);
             g.FillEllipse(&dot, 22.0f, 538.0f, 8.0f, 8.0f);
-            std::wstring t1 = g_installed ? (g_fromInstall ? L"Installed" : L"Installed \x00B7 running portable copy")
-                                          : L"Portable mode";
-            std::wstring t2 = std::wstring(L"v") + APP_VERSION_W +
-                              (g_installed ? L" \x00B7 Start menu & Apps list" : L" \x00B7 Install to keep it on this PC");
-            REAL maxW = (g_installed ? 212.0f : 330.0f) - 38 - 8;
+
+            REAL maxW = (g_installed ? 236.0f : 336.0f) - 36 - 8;
+            if (linkActive) {
+                subCol = (g_updStage == UpdStage::Error) ? P.warn : P.accent;
+                if (g_hover == ID_CHECK_UPDATE) subCol = Mix(subCol, P.text, 0.35f);
+            }
             Text(g, t1, fBody, P.text, RectF(36, 532, maxW, 20));
-            Text(g, t2, fSub, P.muted, RectF(36, 552, maxW, 18));
+            Text(g, t2, fSub, subCol, RectF(36, 552, maxW, 18));
+            if (linkActive && g_hover == ID_CHECK_UPDATE) {
+                REAL tw = TextWidth(g, t2, fSub);
+                if (tw > maxW) tw = maxW;
+                Pen ul(subCol, 1.0f);
+                g.DrawLine(&ul, 36.0f, 567.0f, 36.0f + tw, 567.0f);
+            }
         }
         if (g_installed) {
             DrawButton(g, GetRect(ID_UNINSTALL), L"Uninstall", 2, g_hover == ID_UNINSTALL, g_pressed == ID_UNINSTALL);
-            DrawButton(g, GetRect(ID_REINSTALL), L"Reinstall", 1, g_hover == ID_REINSTALL, g_pressed == ID_REINSTALL);
+            if (g_updateAvailable)
+                DrawButton(g, GetRect(ID_REINSTALL), L"Update", 0, g_hover == ID_REINSTALL, g_pressed == ID_REINSTALL);
+            else
+                DrawButton(g, GetRect(ID_REINSTALL), L"Reinstall", 1, g_hover == ID_REINSTALL, g_pressed == ID_REINSTALL);
         } else {
             DrawButton(g, GetRect(ID_INSTALL), L"Install", 0, g_hover == ID_INSTALL, g_pressed == ID_INSTALL);
         }
     }
-    BitBlt(hdc, 0, 0, pw, ph, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    BitBlt(hdc, 0, 0, pw, ph, g_bufDc, 0, 0, SRCCOPY);
 }
 
 // ---------------------------------------------------------------------------
@@ -911,12 +1214,6 @@ void UnregisterHealthNotifications(HWND hwnd) {
             g_displayNotify = nullptr;
         }
     }
-}
-
-void ScheduleWakeRehooks(HWND hwnd) {
-    Engine::Rehook();
-    g_wakeRehooksLeft = 3;
-    SetTimer(hwnd, TIMER_WAKE_REHOOK, 600, nullptr);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -1028,31 +1325,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_TIMER:
             if (wp == TIMER_ANIM) {
-                bool busy = false;
-                for (int id : {ID_MASTER, ID_DRAG, ID_STARTUP}) {
-                    float t = AnimTarget(id), &a = g_anim[id];
-                    float d = t - a;
-                    if (d > 0.002f || d < -0.002f) { a += d * 0.3f; busy = true; }
-                    else a = t;
+                if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+                    for (int id : {ID_MASTER, ID_DRAG, ID_STARTUP}) g_anim[id] = AnimTarget(id);
+                    KillTimer(hwnd, TIMER_ANIM);
+                } else {
+                    bool busy = false;
+                    for (int id : {ID_MASTER, ID_DRAG, ID_STARTUP}) {
+                        float t = AnimTarget(id), &a = g_anim[id];
+                        float d = t - a;
+                        if (d > 0.002f || d < -0.002f) { a += d * 0.3f; busy = true; }
+                        else a = t;
+                    }
+                    Invalidate();
+                    if (!busy) KillTimer(hwnd, TIMER_ANIM);
                 }
-                Invalidate();
-                if (!busy) KillTimer(hwnd, TIMER_ANIM);
             } else if (wp == TIMER_REFRESH) {
                 Engine::CheckHealth();
                 LONG b = Engine::BlockedCount();
                 if (b != g_lastBlocked) {
                     g_lastBlocked = b;
                     UpdateTray();
-                    if (IsWindowVisible(hwnd)) Invalidate();
+                    if (IsWindowVisible(hwnd) && !IsIconic(hwnd)) Invalidate();
                 }
-            } else if (wp == TIMER_REHOOK) {
-                Engine::Rehook();
-            } else if (wp == TIMER_WAKE_REHOOK) {
-                Engine::Rehook();
-                if (--g_wakeRehooksLeft <= 0) KillTimer(hwnd, TIMER_WAKE_REHOOK);
             } else if (wp == TIMER_SAVE) {
                 KillTimer(hwnd, TIMER_SAVE);
                 SaveSettings();
+                UpdateTray();
             } else if (wp == TIMER_TRAY_RETRY) {
                 if (!g_trayAdded) TrayAdd();
                 else KillTimer(hwnd, TIMER_TRAY_RETRY);
@@ -1078,13 +1376,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_APP_EXIT:
             QuitApp();
             return 0;
+        case WM_APP_UPDATER:
+            OnUpdaterMessage(hwnd, wp, lp);
+            return 0;
 
         case WM_ACTIVATE:
-            if (LOWORD(wp) != WA_INACTIVE) {
-                bool before = g_startup || g_installed;
-                RefreshInstallState();
-                if (before != (g_startup || g_installed)) StartAnim();
-                Invalidate();
+            if (LOWORD(wp) != WA_INACTIVE && !IsIconic(hwnd)) {
+                if (RefreshInstallState(false)) Invalidate();
             }
             break;
 
@@ -1109,20 +1407,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_WTSSESSION_CHANGE:
             if (wp == WTS_SESSION_UNLOCK || wp == WTS_CONSOLE_CONNECT ||
                 wp == WTS_REMOTE_CONNECT || wp == WTS_SESSION_LOGON) {
-                ScheduleWakeRehooks(hwnd);
+                Engine::NotifyWake();
             }
             break;
 
         case WM_POWERBROADCAST:
             if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND ||
                 wp == PBT_APMRESUMECRITICAL) {
-                ScheduleWakeRehooks(hwnd);
+                Engine::NotifyWake();
             } else if (wp == PBT_POWERSETTINGCHANGE && lp) {
                 const POWERBROADCAST_SETTING* ps = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
                 if (IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState) &&
-                    ps->DataLength >= sizeof(DWORD) &&
-                    *reinterpret_cast<const DWORD*>(ps->Data) != 0) {
-                    ScheduleWakeRehooks(hwnd);
+                    ps->DataLength >= sizeof(DWORD)) {
+                    const DWORD state = *reinterpret_cast<const DWORD*>(ps->Data);
+                    if (state == 0) {
+                        g_displayWasOff = true;
+                    } else if (g_displayWasOff) {
+                        g_displayWasOff = false;
+                        Engine::NotifyWake();
+                    }
                 }
             }
             break;
@@ -1133,11 +1436,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_DESTROY:
             KillTimer(hwnd, TIMER_SAVE);
-            KillTimer(hwnd, TIMER_WAKE_REHOOK);
+            InterlockedExchange(&g_updCancel, 1);
+            if (g_updThread) {
+                WaitForSingleObject(g_updThread, 1500);
+                CloseHandle(g_updThread);
+                g_updThread = nullptr;
+            }
             UnregisterHealthNotifications(hwnd);
             if (!g_noSave) SaveSettings();
             Engine::Stop();
             TrayRemove();
+            FreeBackbuffer();
             PostQuitMessage(0);
             return 0;
     }
@@ -1162,6 +1471,12 @@ bool HasArg(int argc, wchar_t** argv, const wchar_t* a) {
     return false;
 }
 
+std::wstring ArgValue(int argc, wchar_t** argv, const wchar_t* a) {
+    for (int i = 1; i + 1 < argc; ++i)
+        if (lstrcmpiW(argv[i], a) == 0) return argv[i + 1];
+    return L"";
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
@@ -1171,50 +1486,144 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     const bool argTray = HasArg(argc, argv, L"--tray");
     const bool argUninstall = HasArg(argc, argv, L"--uninstall");
     const bool argInstalled = HasArg(argc, argv, L"--installed");
+    const bool argUpdated = HasArg(argc, argv, L"--updated");
+    const bool argFinishUpdate = HasArg(argc, argv, L"--finish-update");
+    const bool argElevatedUpdate = HasArg(argc, argv, L"--elevated-update");
+    const bool argApplyUpdate = HasArg(argc, argv, L"--apply-update");
+    const std::wstring elevDst = argElevatedUpdate ? ArgValue(argc, argv, L"--elevated-update") : L"";
+    const std::wstring applyPidStr = argApplyUpdate ? ArgValue(argc, argv, L"--apply-update") : L"";
+    const std::wstring callerPidStr = ArgValue(argc, argv, L"--caller-pid");
+    const std::wstring cleanupFile = ArgValue(argc, argv, L"--cleanup-file");
     LocalFree(argv);
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // ---- single instance --------------------------------------------------
-    g_mutex = CreateMutexW(nullptr, TRUE, kMutex);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND other = FindWindowW(kClass, nullptr);
-        if (argUninstall) {
-            if (other) PostMessageW(other, WM_APP_EXIT, 0, 0);
-            DWORD w = WaitForSingleObject(g_mutex, 8000);
-            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return 1;
-        } else if (argInstalled) {
-            // Previous copy is still shutting down; wait for it.
-            DWORD w = WaitForSingleObject(g_mutex, 5000);
-            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return 1;
-        } else {
-            if (other) {
-                DWORD pid = 0;
-                GetWindowThreadProcessId(other, &pid);
-                AllowSetForegroundWindow(pid);
-                PostMessageW(other, WM_APP_SHOW, 0, 0);
-            }
-            return 0;
-        }
-    }
-    if (argUninstall) {
-        int rc = RunUninstallFlow();
+    if (argElevatedUpdate) {
+        DWORD callerPid = callerPidStr.empty() ? 0 : (DWORD)wcstoul(callerPidStr.c_str(), nullptr, 10);
+        std::wstring dst = elevDst.empty() ? Inst::InstalledExe() : elevDst;
+        int rc = Inst::RunElevatedUpdate(dst, callerPid);
         CoUninitialize();
         return rc;
     }
 
-    // Start mouse chatter protection immediately (before GDI+, fonts, window, or tray IPC).
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    LoadSettings();
-    const bool hookOk = Engine::Start();
-    {
-        Engine::Config ec;
-        ec.enabled = S.enabled;
-        ec.thresholdMs = S.threshold;
-        ec.buttons = S.buttons;
-        ec.dragSafe = S.dragSafe;
-        Engine::Apply(ec);
+    if (argApplyUpdate) {
+        DWORD callerPid =
+            !applyPidStr.empty() ? (DWORD)wcstoul(applyPidStr.c_str(), nullptr, 10)
+                                 : (callerPidStr.empty()
+                                        ? 0
+                                        : (DWORD)wcstoul(callerPidStr.c_str(), nullptr, 10));
+        if (callerPid) {
+            HANDLE hOld = OpenProcess(SYNCHRONIZE, FALSE, callerPid);
+            if (hOld) {
+                WaitForSingleObject(hOld, 5000);
+                CloseHandle(hOld);
+            }
+        }
+        Inst::InstallResult r = Inst::InstallOrUpdate(nullptr);
+        if (r.status == Inst::InstallStatus::UpdatedLive) {
+            std::wstring dst = Inst::InstalledExe();
+            std::wstring dir = Inst::InstallDir();
+            std::wstring cmd =
+                L"\"" + dst + L"\" --updated --cleanup-file \"" + Inst::SelfPath() + L"\"";
+            STARTUPINFOW si = {sizeof(si)};
+            PROCESS_INFORMATION pi = {};
+            if (CreateProcessW(dst.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr,
+                               dir.c_str(), &si, &pi)) {
+                AllowSetForegroundWindow(pi.dwProcessId);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            CoUninitialize();
+            return 0;
+        }
+        if (r.status == Inst::InstallStatus::Failed) {
+            MessageBoxW(nullptr, r.message.c_str(), L"ClickGuard Update",
+                        MB_ICONERROR | MB_OK | MB_SETFOREGROUND);
+            CoUninitialize();
+            return 1;
+        }
+        CoUninitialize();
+        return 0;
     }
+
+    if (Inst::HandlePendingUpdateOnLaunch(argFinishUpdate, nullptr)) {
+        CoUninitialize();
+        return 0;
+    }
+    if (argFinishUpdate && !Inst::IsInstalled()) {
+        CoUninitialize();
+        return 0;
+    }
+
+    // ---- single instance --------------------------------------------------
+    g_mutex = CreateMutexW(nullptr, TRUE, kMutex);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (argTray) {
+            CloseHandle(g_mutex);
+            CoUninitialize();
+            return 0;
+        }
+        if (argUninstall) {
+            HWND other = FindWindowW(kClass, nullptr);
+            if (other) PostMessageW(other, WM_APP_EXIT, 0, 0);
+            DWORD w = WaitForSingleObject(g_mutex, 8000);
+            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+                CloseHandle(g_mutex);
+                CoUninitialize();
+                return 1;
+            }
+        } else if (argInstalled || argUpdated) {
+            // Previous copy is finishing shutdown; wait for it.
+            DWORD w = WaitForSingleObject(g_mutex, 5000);
+            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+                CloseHandle(g_mutex);
+                CoUninitialize();
+                return 1;
+            }
+        } else {
+            // Manual open: wake the existing window unless this copy is strictly newer.
+            HWND other = FindWindowW(kClass, nullptr);
+            bool acquired = false;
+            if (!other) {
+                DWORD w = WaitForSingleObject(g_mutex, 1200);
+                if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+                    acquired = true;
+                } else {
+                    other = FindWindowW(kClass, nullptr);
+                }
+            }
+            if (!acquired) {
+                if (other && !Inst::ShouldReplaceRunningInstance(other)) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(other, &pid);
+                    if (pid) AllowSetForegroundWindow(pid);
+                    PostMessageW(other, WM_APP_SHOW, 0, 0);
+                    CloseHandle(g_mutex);
+                    CoUninitialize();
+                    return 0;
+                }
+                Inst::StopOtherInstances(true, 0);
+                DWORD w = WaitForSingleObject(g_mutex, 5000);
+                if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) {
+                    CloseHandle(g_mutex);
+                    CoUninitialize();
+                    return 1;
+                }
+            }
+        }
+    }
+    if (argUninstall) {
+        int rc = RunUninstallFlow();
+        if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); }
+        CoUninitialize();
+        return rc;
+    }
+
+    // Finish UI/COM/window initialization before installing WH_MOUSE_LL so loader
+    // locks and synchronous Task Scheduler RPCs never stall the mouse cursor.
+    LoadSettings();
+    Inst::CleanupStaleUpdateFiles();
+    if (!cleanupFile.empty()) Inst::AsyncCleanupTempInstaller(cleanupFile);
 
     ULONG_PTR gdipToken;
     GdiplusStartupInput gsi;
@@ -1223,7 +1632,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     LoadPalette();
     CreateFonts();
     Inst::MigrateLegacyStartup();
-    RefreshInstallState();
+    RefreshInstallState(true);
     WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
 
     LoadIconMetric(inst, MAKEINTRESOURCEW(IDI_APP), LIM_SMALL, &g_icoTray);
@@ -1234,7 +1643,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!g_icoLarge) g_icoLarge = LoadIconW(inst, MAKEINTRESOURCEW(IDI_APP));
 
     WNDCLASSEXW wc = {sizeof(wc)};
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = 0;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
     wc.hIcon = g_icoLarge;
@@ -1247,7 +1656,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     const DWORD exStyle = 0;
     HWND hwnd = CreateWindowExW(exStyle, kClass, L"ClickGuard", style, CW_USEDEFAULT, CW_USEDEFAULT, 100,
                                 100, nullptr, nullptr, inst, nullptr);
-    if (!hwnd) return 1;
+    if (!hwnd) {
+        if (g_mutex) { ReleaseMutex(g_mutex); CloseHandle(g_mutex); }
+        GdiplusShutdown(gdipToken);
+        CoUninitialize();
+        return 1;
+    }
     if (WM_TASKBARCREATED) ChangeWindowMessageFilterEx(hwnd, WM_TASKBARCREATED, MSGFLT_ALLOW, nullptr);
 
     // Size for this monitor's DPI and center on the work area.
@@ -1267,20 +1681,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     for (int id = 0; id < ID_COUNT; ++id) g_anim[id] = AnimTarget(id);
 
     TrayAdd();
-    if (!hookOk && !argTray) {
-        MessageBoxW(hwnd, L"Could not install the mouse hook. ClickGuard cannot filter clicks.",
-                    L"ClickGuard", MB_ICONERROR);
-    }
-    SetTimer(hwnd, TIMER_REFRESH, 300, nullptr);
-    SetTimer(hwnd, TIMER_REHOOK, 60 * 1000, nullptr);
-
     if (!argTray) {
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         SetForegroundWindow(hwnd);
     }
+
+    const bool hookOk = Engine::Start();
+    {
+        Engine::Config ec;
+        ec.enabled = S.enabled;
+        ec.thresholdMs = S.threshold;
+        ec.buttons = S.buttons;
+        ec.dragSafe = S.dragSafe;
+        Engine::Apply(ec);
+    }
+    if (!hookOk && !argTray) {
+        MessageBoxW(hwnd, L"Could not install the mouse hook. ClickGuard cannot filter clicks.",
+                    L"ClickGuard", MB_ICONERROR);
+    }
+    SetTimer(hwnd, TIMER_REFRESH, 500, nullptr);
+
     if (argInstalled)
         Notify(L"ClickGuard installed", L"It now starts with Windows and lives in your system tray.");
+    else if (argUpdated)
+        Notify(L"ClickGuard updated to v" APP_VERSION_W,
+               L"Your settings were kept and protection is active.");
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {

@@ -18,17 +18,18 @@ Grab `ClickGuard.exe` (or `ClickGuard-win64.zip`) for **Windows 10/11 64-bit** f
 - **Self-healing hook**: ClickGuard disables Windows background power throttling, monitors cursor activity, and automatically re-registers its mouse hook after sleep, Modern Standby, monitor wake, lock screen, or long idle periods.
 
 ## Usage
-- Run `ClickGuard.exe` to open the settings window. Closing the window hides it to the tray; it keeps running there.
-- **Tray icon:** click it to open settings. Right-click it for enable/pause, threshold presets, drag-safe, start with Windows, install/reinstall/uninstall, and exit.
+- Run `ClickGuard.exe` to open the settings window. Opening a new copy closes any running old instance first so you always see the new version. Closing the window hides it to the tray; it keeps running there.
+- **Tray icon:** click it to open settings. Right-click it for enable/pause, threshold presets, start with Windows, drag-safe, install/update/reinstall/uninstall, and exit.
 - In the window, the scroll wheel or arrow keys over the threshold card change the value by 1 ms (hold Shift for 10 ms). Esc hides the window.
 
-## Install / Reinstall / Uninstall (per-user, no admin needed)
+## Install / Update / Reinstall / Uninstall (per-user, no admin needed)
 - **Install** copies the exe to `%LOCALAPPDATA%\Programs\ClickGuard`, adds a Start menu shortcut, adds an entry under
   *Settings → Apps → Installed apps*, turns on *Start with Windows*, and restarts from the installed copy.
 - **Instant startup:** *Start with Windows* registers a per-user Task Scheduler logon task (`0s` delay, normal interactive
   priority, no admin needed) to bypass Windows Explorer's `Run`-key startup delay. Legacy `HKCU\...\Run` entries are
   migrated automatically (and `Run` is used as a fallback if Task Scheduler is unavailable).
-- **Reinstall** copies the running exe over the installed one (this is how you update) and rebuilds the shortcut, startup and uninstall entries.
+- **Update / Reinstall:** when you open a newer `ClickGuard.exe`, the button changes to **Update**. It closes any running old instance, replaces the installed copy (falling back to NTFS rename-aside, UAC elevation, or a restart prompt if Windows is still locking the file), refreshes shortcuts/startup, and launches the updated copy. If an update ever stays stuck after restarting, ClickGuard opens the folder and asks you to remove it manually.
+- **Check update on GitHub:** click **Check update on GitHub** in the footer (or tray menu) to check the latest release on `petrustjoi/ClickGuard`. If a newer version is available, ClickGuard downloads the matching CPU architecture `.exe` (`x64` / `x86`), closes the old instance, installs the new copy, cleans up temporary installer files, and opens the updated version.
 - **Uninstall** removes the startup entry, the shortcut, the Apps entry, your settings and the files. You can also run it from *Installed apps*.
 
 Settings are stored in `HKCU\Software\ClickGuard`.
@@ -42,10 +43,11 @@ Settings are stored in `HKCU\Software\ClickGuard`.
 ## Build (from Linux)
 ```
 sudo apt-get install mingw-w64 && pip install pillow
-./build.sh        # -> dist/ClickGuard.exe (static, ~400 KB, Windows 10/11 x64)
+./build.sh             # -> dist/ClickGuard.exe (static, Windows 10/11 x64)
+./build.sh --all-arch  # -> ClickGuard.exe, ClickGuard-x64.exe, ClickGuard-x86.exe
 ```
 
 ## Publishing a Release (GitHub Actions)
-This repository includes `.github/workflows/release.yml`, which automatically cross-compiles `ClickGuard.exe` and attaches `ClickGuard.exe`, `ClickGuard-win64.zip`, and `SHA256SUMS.txt` to a GitHub Release:
-- Push a `v*` tag (e.g. `git tag v1.0.0 && git push origin v1.0.0`), **or**
+This repository includes `.github/workflows/release.yml`, which automatically cross-compiles `ClickGuard.exe` (x64), `ClickGuard-x64.exe`, and `ClickGuard-x86.exe` and attaches them along with `ClickGuard-win64.zip` and `SHA256SUMS.txt` to a GitHub Release:
+- Push a `v*` tag (e.g. `git tag v1.0.2 && git push origin v1.0.2`), **or**
 - Go to **Actions → Build and Release ClickGuard → Run workflow** on GitHub and enter the tag name.

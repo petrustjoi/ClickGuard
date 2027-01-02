@@ -40,12 +40,12 @@ struct PowerThrottlingState {
 constexpr ULONG kPowerThrottlingVersion = 1;
 constexpr ULONG kPowerThrottlingExecSpeed = 0x1;
 constexpr ULONG kPowerThrottlingIgnoreTimerRes = 0x4;
-constexpr int   kProcessPowerThrottling = 4;
 constexpr int   kThreadPowerThrottling = 3;
 
 volatile LONG g_enabled = 1, g_threshold = 80, g_buttons = BTN_LEFT, g_dragSafe = 1;
 volatile LONG g_blocked = 0;
 volatile LONG g_hookSeq = 0;
+volatile LONG g_wakePending = 0;
 
 HANDLE g_thread = nullptr;
 DWORD  g_threadId = 0;
@@ -62,20 +62,8 @@ struct Btn {
 };
 Btn g_b[3];
 
-const DWORD kUp[3] = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
-
-void DisableProcessPowerThrottling() {
-    typedef BOOL(WINAPI * SetProcInfoFn)(HANDLE, int, LPVOID, DWORD);
-    auto fn = reinterpret_cast<SetProcInfoFn>(
-        GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessInformation"));
-    if (!fn) return;
-    PowerThrottlingState st = {
-        kPowerThrottlingVersion,
-        kPowerThrottlingExecSpeed | kPowerThrottlingIgnoreTimerRes,
-        0
-    };
-    fn(GetCurrentProcess(), kProcessPowerThrottling, &st, sizeof(st));
-}
+const DWORD kUp[3]   = {MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP};
+const DWORD kDown[3] = {MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_MIDDLEDOWN};
 
 void DisableThreadPowerThrottling() {
     typedef BOOL(WINAPI * SetThreadInfoFn)(HANDLE, int, LPVOID, DWORD);
@@ -154,14 +142,15 @@ bool InstallOrReplaceHook() {
 
 LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
     if (code != HC_ACTION) return CallNextHookEx(g_hook, code, wp, lp);
+    // Physical mouse heartbeat + zero-overhead fast path for moves (no lp deref).
+    g_hookSeq = g_hookSeq + 1;
+    if (wp == WM_MOUSEMOVE) return CallNextHookEx(nullptr, code, wp, lp);
+
     const MSLLHOOKSTRUCT* m = reinterpret_cast<const MSLLHOOKSTRUCT*>(lp);
 
     // Never touch synthetic input (ours or other tools').
     if (m->flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED))
         return CallNextHookEx(g_hook, code, wp, lp);
-
-    // Physical mouse heartbeat for CheckHealth() watchdog.
-    g_hookSeq = g_hookSeq + 1;
 
     int idx = -1;
     bool down = false;
@@ -172,7 +161,7 @@ LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
         case WM_RBUTTONUP:   idx = 1; break;
         case WM_MBUTTONDOWN: idx = 2; down = true; break;
         case WM_MBUTTONUP:   idx = 2; break;
-        default: return CallNextHookEx(g_hook, code, wp, lp);  // moves, wheel...
+        default: return CallNextHookEx(g_hook, code, wp, lp);  // wheel...
     }
 
     if (!g_enabled || !(g_buttons & (1u << idx)))
@@ -193,8 +182,9 @@ LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
                 ArmTimer();
                 return 1;
             }
-            // Timer was late: flush this and any other pending UP before native DOWN.
-            INPUT ins[3];
+            // Timer was late: flush pending UP(s) before DOWN.
+            const bool altNow = IsAltDown();
+            INPUT ins[4];
             UINT n = 0;
             Fill(ins[n++], kUp[idx]);
             for (int i = 0; i < 3; ++i) {
@@ -205,10 +195,16 @@ LRESULT CALLBACK HookProc(int code, WPARAM wp, LPARAM lp) {
                     g_b[i].haveLastUp = true;
                 }
             }
+            b.swallowUp = false;
+            b.instantRelease = !g_dragSafe || altNow;
+            if (!altNow) {
+                Fill(ins[n++], kDown[idx]);
+                SendInput(n, ins, sizeof(INPUT));
+                ArmTimer();
+                return 1;
+            }
             SendInput(n, ins, sizeof(INPUT));
             ArmTimer();
-            b.swallowUp = false;
-            b.instantRelease = !g_dragSafe || IsAltDown();
             return CallNextHookEx(g_hook, code, wp, lp);
         }
 
@@ -322,7 +318,6 @@ done:
 
 bool Start() {
     if (g_thread) return true;
-    DisableProcessPowerThrottling();
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_thread = CreateThread(nullptr, 0, HookThread, ready, 0, &g_threadId);
     if (!g_thread) { CloseHandle(ready); return false; }
@@ -355,32 +350,140 @@ void Rehook() {
     if (g_thread) PostThreadMessageW(g_threadId, WM_ENGINE_REHOOK, 0, 0);
 }
 
+void NotifyWake() {
+    InterlockedExchange(&g_wakePending, 1);
+}
+
+namespace {
+
+bool TokenIntegrityRid(HANDLE tok, DWORD& outRid) {
+    BYTE buf[256];
+    DWORD sz = 0;
+    if (!GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &sz)) return false;
+    auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
+    if (!tml->Label.Sid) return false;
+    PUCHAR cnt = GetSidSubAuthorityCount(tml->Label.Sid);
+    if (!cnt || *cnt == 0) return false;
+    PDWORD rid = GetSidSubAuthority(tml->Label.Sid, (DWORD)(*cnt - 1));
+    if (!rid) return false;
+    outRid = *rid;
+    return true;
+}
+
+DWORD OurIntegrityRid() {
+    static DWORD cached = 0;
+    static bool initialized = false;
+    if (initialized) return cached;
+    initialized = true;
+    cached = SECURITY_MANDATORY_MEDIUM_RID;
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        DWORD rid = 0;
+        if (TokenIntegrityRid(tok, rid)) cached = rid;
+        CloseHandle(tok);
+    }
+    return cached;
+}
+
+bool IsHigherIntegrityPid(DWORD pid) {
+    if (!pid) return false;
+    static DWORD lastPid = 0;
+    static bool lastHigher = false;
+    if (pid == lastPid) return lastHigher;
+
+    bool higher = false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) {
+        higher = (GetLastError() == ERROR_ACCESS_DENIED);
+    } else {
+        HANDLE tok = nullptr;
+        if (!OpenProcessToken(h, TOKEN_QUERY, &tok)) {
+            higher = (GetLastError() == ERROR_ACCESS_DENIED);
+        } else {
+            DWORD rid = 0;
+            if (TokenIntegrityRid(tok, rid)) higher = (rid > OurIntegrityRid());
+            CloseHandle(tok);
+        }
+        CloseHandle(h);
+    }
+    lastPid = pid;
+    lastHigher = higher;
+    return higher;
+}
+
+bool IsUiPiSuppressed(POINT pt) {
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(fg, &pid);
+        if (IsHigherIntegrityPid(pid)) return true;
+    }
+    HWND under = WindowFromPoint(pt);
+    if (under) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(under, &pid);
+        if (IsHigherIntegrityPid(pid)) return true;
+    }
+    return false;
+}
+
+}  // namespace
+
 void CheckHealth() {
     if (!g_thread) return;
     static POINT lastPt = {LONG_MIN, LONG_MIN};
     static LONG lastSeq = 0;
     static bool wasInaccessible = false;
+    static int missedMoves = 0;
     static ULONGLONG lastRehookMs = 0;
 
     POINT pt = {};
     if (!GetCursorPos(&pt)) {
         wasInaccessible = true;
+        missedMoves = 0;
         return;
     }
     const LONG seq = g_hookSeq;
+    const bool moved = (lastPt.x != LONG_MIN && (pt.x != lastPt.x || pt.y != lastPt.y));
     bool needRehook = false;
+    ULONGLONG cooldownMs = 3000ULL;
+
     if (wasInaccessible) {
         wasInaccessible = false;
+        missedMoves = 0;
+        InterlockedExchange(&g_wakePending, 0);
         needRehook = true;
-    } else if (lastPt.x != LONG_MIN && (pt.x != lastPt.x || pt.y != lastPt.y) && seq == lastSeq) {
-        needRehook = true;
+    } else if (moved) {
+        if (seq == lastSeq) {
+            if (IsUiPiSuppressed(pt)) {
+                missedMoves = 0;
+            } else {
+                ++missedMoves;
+                const bool wake = (InterlockedExchange(&g_wakePending, 0) != 0);
+                if (wake) {
+                    needRehook = true;
+                    cooldownMs = 3000ULL;
+                } else if (missedMoves >= 6) {
+                    needRehook = true;
+                    cooldownMs = 15000ULL;
+                }
+            }
+        } else {
+            missedMoves = 0;
+            InterlockedExchange(&g_wakePending, 0);
+        }
+    } else if (seq != lastSeq) {
+        missedMoves = 0;
+        InterlockedExchange(&g_wakePending, 0);
     }
+
     lastPt = pt;
     lastSeq = seq;
     if (needRehook) {
         const ULONGLONG now = GetTickCount64();
-        if (now - lastRehookMs >= 500) {
+        if (lastRehookMs == 0 || (now - lastRehookMs) >= cooldownMs) {
             lastRehookMs = now;
+            missedMoves = 0;
             Rehook();
         }
     }

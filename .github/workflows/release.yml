@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v1.0.1)"
+        description: "Release tag to create or update (e.g. v1.0.2)"
         required: true
-        default: "v1.0.1"
+        default: "v1.0.2"
         type: string
 
 permissions:
@@ -27,17 +27,17 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends mingw-w64 python3-pil zip
 
-      - name: Build ClickGuard.exe
+      - name: Build ClickGuard.exe (x64 & x86)
         run: |
           chmod +x build.sh
-          ./build.sh
+          ./build.sh --all-arch
 
       - name: Package release assets
         run: |
           cp README.md LICENSE dist/
           (cd dist && zip -9 ClickGuard-win64.zip ClickGuard.exe README.md LICENSE)
           rm -f dist/README.md dist/LICENSE
-          (cd dist && sha256sum ClickGuard.exe ClickGuard-win64.zip > SHA256SUMS.txt)
+          (cd dist && sha256sum ClickGuard.exe ClickGuard-x64.exe ClickGuard-x86.exe ClickGuard-win64.zip > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -48,12 +48,16 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               dist/ClickGuard.exe \
+              dist/ClickGuard-x64.exe \
+              dist/ClickGuard-x86.exe \
               dist/ClickGuard-win64.zip \
               dist/SHA256SUMS.txt \
               --clobber
           elif [ "${{ github.ref_type }}" = "tag" ]; then
             gh release create "$TAG" \
               dist/ClickGuard.exe \
+              dist/ClickGuard-x64.exe \
+              dist/ClickGuard-x86.exe \
               dist/ClickGuard-win64.zip \
               dist/SHA256SUMS.txt \
               --title "ClickGuard $TAG" \
@@ -61,6 +65,8 @@ jobs:
           else
             gh release create "$TAG" \
               dist/ClickGuard.exe \
+              dist/ClickGuard-x64.exe \
+              dist/ClickGuard-x86.exe \
               dist/ClickGuard-win64.zip \
               dist/SHA256SUMS.txt \
               --target "${{ github.ref_name }}" \
